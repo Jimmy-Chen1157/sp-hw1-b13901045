@@ -1,10 +1,35 @@
-#define _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 
+#include "server.h" 
+#include <limits.h> 
+#include <signal.h> 
+#include <stdint.h> 
 
-#include "server.h"
+#ifdef DEBUG 
+#define DBG(...) fprintf(stderr, __VA_ARGS__)
+#else
+#define DBG(...) ((void)0)
+#endif
 
-#include <limits.h>
-#include <signal.h>
-#include <stdint.h>
+/* only state, registration, and locks will be reset to READY in
+   CLOSE_TRANSFER, release_update, cleanup_transfer
+ */
+
+
+// release transfer locks and registration, resets state to READY
+#define CLOSE_TRANSFER(sender)                                        \
+    do {                                                              \
+        record_owner[(sender)->account_index] = -1;                   \
+        record_owner[(sender)->target_index] = -1;                    \
+        receiver_fd[(sender)->target_index] = -1;                     \
+        requestP[(sender)->peer_fd].state = READY;                    \
+        (sender)->state = READY;                                      \
+        int ret1 = set_record_lock((sender)->account_index, F_UNLCK); \
+        int ret2 = set_record_lock((sender)->target_index, F_UNLCK);  \
+        if (ret1 < 0 || ret2 < 0) {                                   \
+          return false;                                               \
+        }                                                             \
+       } while (0)
+
 
 /*
  * Implement four TODOs in order:
@@ -36,6 +61,9 @@ int record_fd;
 int record_owner[ACCOUNT_NUM];
 int receiver_fd[ACCOUNT_NUM];
 
+static fd_set master_set, read_set, write_set;
+static char msg[MAX_MSG_LEN];
+
 static int send_text(int fd, const char *text) {
     /*
      * TODO 1: Send the entire string to this blocking client socket using
@@ -44,9 +72,26 @@ static int send_text(int fd, const char *text) {
      *
      * This is also used for the welcome message, so complete it first.
      */
-    (void)fd;
-    (void)text;
-    return -1;
+    
+    ssize_t nwritten, ntowrite;
+
+    ntowrite = strlen(text);
+
+    while (ntowrite > 0) {
+      errno = 0;
+      nwritten = write(fd, text, ntowrite);
+
+      if (nwritten > 0) {
+        ntowrite -= nwritten;
+        text += nwritten;
+        continue;
+      } 
+
+      if (errno != EINTR || nwritten == 0)
+        return -1;
+
+    }
+    return 0;
 }
 
 static void init_request(request *req) {
@@ -103,20 +148,26 @@ static int set_record_lock(int index, short type) {
      * Return the syscall result and preserve errno on failure.
      * The success stub is only for developing Task 1.
      */
-    (void)index;
-    (void)type;
-    return 0;
+    struct flock fl = {
+      .l_type   = type,
+      .l_whence = SEEK_SET,
+      .l_start  = index * sizeof(account_record),
+      .l_len    = sizeof(account_record)
+    };
+    return fcntl(record_fd, F_SETLK, &fl);
 }
 
 static void release_update(request *req) {
     if (req->state != WAIT_UPDATE) return;
     /* TODO 2: Release this request's update lock and matching local owner. */
-
+    record_owner[req->account_index] = -1;
+    if (set_record_lock(req->account_index, F_UNLCK) < 0)
+      req->close_pending = true;
+    req->state = READY;
     /*
      * TODO 1: Reset the update-related fields to their READY values.
      * Preserve the connection and input buffer. Repeated cleanup must be safe.
      */
-    (void)req;
 }
 
 static void close_client(int fd, fd_set *master) {
@@ -127,8 +178,8 @@ static void close_client(int fd, fd_set *master) {
      * TODO 3: Remove fd from the monitored set when master is non-NULL.
      * The sequential development loop passes NULL.
      */
-    (void)master;
-
+     
+    FD_CLR(fd, master);
     close(fd);
     init_request(&requestP[fd]);
 }
@@ -141,7 +192,7 @@ static void close_failed_clients(fd_set *master) {
     bool again;
     do {
         again = false;
-        for (int fd = 0; fd < maxfd; ++fd) {
+        for (int fd = 0; fd < maxfd+1; ++fd) {
             if (requestP[fd].conn_fd >= 0 && requestP[fd].close_pending) {
                 close_client(fd, master);
                 again = true;
@@ -243,6 +294,7 @@ static int write_record_at(int index, const account_record *record) {
                : -1;
 }
 
+
 /* A handler returns true to keep the connection, false to close it. */
 static bool handle_ready(request *req, const char *line) {
     /* TODO 1: read <id>, update <id>, exit. Invalid input closes the client.
@@ -251,10 +303,101 @@ static bool handle_ready(request *req, const char *line) {
      * After acquiring an update lock, read the current balance and enter
      * WAIT_UPDATE. There is no blocking update mode or retry state.
      */
-    (void)req; (void)line;
-    (void)ready_prompt; (void)update_prompt;
-    (void)parse_account_command; (void)read_record_at; (void)set_record_lock;
+    account_record record;
+    int ret;
+
+    if (parse_account_command(line, "read", &req->account_index)) {
+      // error handled by default handler (without release_update and cleanup_transfer)
+
+      // in-process lock
+      if (record_owner[req->account_index] != -1)
+        goto handle_ready_locked;
+      
+      errno = 0;
+      ret = set_record_lock(req->account_index, F_RDLCK);
+
+      // inter-process lock
+      if (errno == EACCES || errno == EAGAIN)
+        goto handle_ready_locked;
+
+      if (ret < 0)
+        return false;
+        
+      if (read_record_at(req->account_index, &record) < 0) {
+        set_record_lock(req->account_index, F_UNLCK);
+        return false;
+      }
+          
+
+      if (set_record_lock(req->account_index, F_UNLCK) < 0)
+        return false;
+      
+      req->current_balance = record.balance;
+
+      snprintf(msg, MAX_MSG_LEN, 
+               ">>> Account %d balance: %d\n", 
+               req->account_index+ACCOUNT_ID_START, req->current_balance);
+      if (send_text(req->conn_fd, msg) < 0)
+        return false;
+      if (send_text(req->conn_fd, ready_prompt) < 0)
+        return false;
+      return true;
+    } 
+
+    if (parse_account_command(line, "update", &req->account_index)) {
+ 
+      // error handled by default handler (without release_update and cleanup_transfer)
+      // in-process lock
+      if (record_owner[req->account_index] != -1)
+        goto handle_ready_locked;
+
+      errno = 0;
+      ret = set_record_lock(req->account_index, F_WRLCK);
+      
+      // inter-process lock
+      if (errno == EACCES || errno == EAGAIN)
+        goto handle_ready_locked;
+
+      if (ret < 0)
+        return false;
+
+      record_owner[req->account_index] = req->conn_fd;
+      req->state = WAIT_UPDATE;
+
+      // error handled by release_udpate()
+      if (read_record_at(req->account_index, &record) < 0)
+        return false; 
+
+      req->current_balance = record.balance;
+
+      snprintf(msg, MAX_MSG_LEN, 
+               ">>> Account %d balance: %d\n", 
+               req->account_index+ACCOUNT_ID_START, req->current_balance);
+      if (send_text(req->conn_fd, msg) < 0)
+        return false;
+
+      if (send_text(req->conn_fd, ">>> Update lock acquired.\n") < 0)
+        return false;
+      if (send_text(req->conn_fd, update_prompt) < 0)
+        return false;
+      return true;
+    }
+
+    if (strcmp(line, "exit") == 0) {
+      send_text(req->conn_fd, ">>> Client exit.\n");
+      return false;
+    }
+
+    send_text(req->conn_fd, ">>> [Error] Invalid command.\n");
     return false;
+
+handle_ready_locked:
+    // error handled by default handler (without release_update and cleanup_transfer)
+    if (send_text(req->conn_fd, ">>> Locked.\n") < 0)
+      return false;
+    if (send_text(req->conn_fd, ready_prompt) < 0)
+      return false;
+    return true;
 }
 
 static bool handle_wait_update(request *req, const char *line) {
@@ -266,9 +409,53 @@ static bool handle_wait_update(request *req, const char *line) {
      * previously successful adds. cancel is invalid in WAIT_UPDATE.
      * TODO 2: only close/connection cleanup releases the update lock/owner.
      */
-    (void)req; (void)line;
-    (void)parse_delta_command; (void)write_record_at;
-    return false;
+    int delta;
+    long long new_balance;
+    // error handled by release_update()
+    if (parse_delta_command(line, &delta)) {
+      new_balance = (long long)req->current_balance + (long long)delta; 
+      if (new_balance > MAX_BALANCE || new_balance < 0) {
+        if (send_text(req->conn_fd, ">>> [Error] Balance out of range.\n") < 0)
+          return false;
+        if (send_text(req->conn_fd, update_prompt) < 0)
+          return false;
+        return true;
+      }  
+      req->current_balance = new_balance;
+
+      account_record new_val = {.id = req->account_index + ACCOUNT_ID_START,
+                                .balance = req->current_balance};
+
+      // error handled by release_update()
+      if (write_record_at(req->account_index, &new_val) < 0)
+        return false;    
+
+      snprintf(msg, MAX_MSG_LEN, 
+               ">>> Update successful.\n>>> Account %d balance: %d\nPlease enter add <delta> or close: ", 
+               req->account_index+ACCOUNT_ID_START, req->current_balance);
+      if (send_text(req->conn_fd, msg) < 0)
+        return false;
+
+      return true;  
+    }
+
+    if (strcmp(line, "close") == 0) {
+      release_update(req);
+      // error handled by default handler (without release_update and cleanup_transfer)
+      if (send_text(req->conn_fd, ">>> Update closed.\n") < 0)
+        return false;
+      if (send_text(req->conn_fd, ready_prompt) < 0)
+        return false;
+      return true;
+    }
+
+    if (strcmp(line, "exit") == 0) {
+      send_text(req->conn_fd, ">>> Client exit.\n");
+      return false;
+    }
+      
+   send_text(req->conn_fd, ">>> [Error] Invalid command.\n");
+   return false;
 }
 
 /* TODO 4: Complete the two-client transfer lifecycle described in SPEC.md.
@@ -283,7 +470,38 @@ static void cleanup_transfer(request *req) {
      * reset both participants and notify the surviving peer on disconnect.
      * No-op for READY/WAIT_UPDATE. Never commit during cleanup.
      */
-    (void)req;
+    request *re = req;
+    switch (req->state) {
+
+    case WAIT_TRANSFER_IN:
+      re = &requestP[req->peer_fd];
+
+    case WAIT_TRANSFER_OUT:
+      record_owner[re->account_index] = -1;
+      record_owner[re->target_index] = -1;
+      if (set_record_lock(re->account_index, F_UNLCK) < 0)
+        re->close_pending = true;
+      if (set_record_lock(re->target_index, F_UNLCK) < 0)
+        re->close_pending = true;
+
+      if (send_text(req->peer_fd, ">>> Transfer canceled: peer disconnected.\n") < 0)
+        requestP[re->peer_fd].close_pending = true;
+      if (send_text(req->peer_fd, ready_prompt) < 0)
+        requestP[re->peer_fd].close_pending = true;
+
+      re->state = READY; 
+      req = &requestP[re->peer_fd];
+
+    case WAIT_RECEIVE:
+      req->state = READY;
+      receiver_fd[req->account_index] = -1;
+
+    case READY:
+    case WAIT_UPDATE:
+    default:
+      break;
+    }
+    return;
 }
 
 static bool handle_transfer_ready(request *req, const char *line) {
@@ -295,9 +513,156 @@ static bool handle_transfer_ready(request *req, const char *line) {
      * Only after BOTH locks succeed, read/check balances and create an offer.
      * Balance failure also releases both locks and preserves registration.
      */
-    (void)req; (void)line;
-    (void)parse_transfer_command;
-    (void)receive_prompt; (void)transfer_prompt; (void)accept_prompt;
+    if (parse_account_command(line, "receive", &req->account_index)) {
+      if (receiver_fd[req->account_index] != -1) {
+        // default error handler
+        if (send_text(req->conn_fd, ">>> [Error] Receiver already registered.\n") < 0)
+          return false;
+        if (send_text(req->conn_fd, ready_prompt) < 0)
+          return false;
+        return true;
+      }
+      snprintf(msg, MAX_MSG_LEN, ">>> Ready to receive on account %d.\n", 
+                                  req->account_index + ACCOUNT_ID_START);
+      // default error handler
+      if (send_text(req->conn_fd, msg) < 0)
+        return false;
+      if (send_text(req->conn_fd, receive_prompt) < 0)
+        return false;
+      req->state = WAIT_RECEIVE;
+      receiver_fd[req->account_index] = req->conn_fd;
+      return true;
+    }
+
+    if (parse_transfer_command(line, &req->account_index, &req->target_index, &req->amount)) {
+      int ret;
+      req->peer_fd = receiver_fd[req->target_index];
+      request *target_req;
+
+      // check if target is in WAIT_RECEIVE
+      if (req->peer_fd == -1 || requestP[req->peer_fd].state != WAIT_RECEIVE) {
+        // default error handler
+        if (send_text(req->conn_fd, ">>> [Error] Receiver unavailable.\n") < 0)
+          return false;
+        if (send_text(req->conn_fd, ready_prompt) < 0)
+          return false;
+        return true;
+      }
+      target_req = &requestP[req->peer_fd];
+      target_req->peer_fd = req->conn_fd;
+
+      // obtain source file write lock
+      // error handled by default handler
+      errno = 0;
+      if (record_owner[req->account_index] != -1)
+        goto handle_transfer_ready_locked;
+      ret = set_record_lock(req->account_index, F_WRLCK);
+      if (errno == EACCES || errno == EAGAIN)
+        goto handle_transfer_ready_locked;
+      if (ret < 0)
+        return false;
+      record_owner[req->account_index] = req->conn_fd;
+
+      // obtain target file write lock
+      // error handled by default handler
+      errno = 0;
+      if (record_owner[req->target_index] != -1) {
+        record_owner[req->account_index] = -1;
+        if (set_record_lock(req->account_index, F_UNLCK) < 0)
+          return false;
+        goto handle_transfer_ready_locked;
+      }
+      ret = set_record_lock(req->target_index, F_WRLCK);
+      if (errno == EACCES || errno == EAGAIN) {
+        record_owner[req->account_index] = -1;
+        if (set_record_lock(req->account_index, F_UNLCK) < 0)
+          return false;
+        goto handle_transfer_ready_locked;
+      }
+      if (ret < 0) {
+        record_owner[req->account_index] = -1;
+        set_record_lock(req->account_index, F_UNLCK);
+        return false;
+      }
+      record_owner[req->target_index] = req->conn_fd;
+
+      // read target and source balance
+      // error handled by default handler
+      account_record record;
+      if (read_record_at(req->target_index, &record) < 0) 
+        goto release_lock_on_failure;
+      req->target_balance = record.balance; 
+      target_req->current_balance = record.balance;
+      
+      if (read_record_at(req->account_index, &record) < 0)
+        goto release_lock_on_failure;
+      req->current_balance = record.balance;
+      
+      long long target_new_balance, source_new_balance;
+      target_new_balance = (long long)req->target_balance + (long long)req->amount;
+      source_new_balance = (long long)req->current_balance - (long long)req->amount;
+      if (target_new_balance > MAX_BALANCE  ||
+          target_new_balance < 0            ||
+          source_new_balance > MAX_BALANCE ||
+          source_new_balance < 0) {
+        if (send_text(req->conn_fd, ">>> [Error] Balance out of range.\n") < 0)
+          goto release_lock_on_failure;
+        if (send_text(req->conn_fd, ready_prompt) < 0)
+          goto release_lock_on_failure;
+        record_owner[req->account_index] = -1;
+        record_owner[req->target_index] = -1;
+        int ret1 = set_record_lock(req->account_index, F_UNLCK);
+        int ret2 = set_record_lock(req->target_index, F_UNLCK);
+        if (ret1 < 0 || ret2 < 0) {
+          return false;
+        }
+        return true;
+      }
+
+      // error handled by default_handler
+      if (send_text(req->conn_fd, ">>> Transfer requested.\n") < 0)
+        goto release_lock_on_failure;
+      if (send_text(req->conn_fd, transfer_prompt) < 0)
+        goto release_lock_on_failure;
+      
+      // send receiver
+      snprintf(msg, MAX_MSG_LEN, ">>> Transfer offer: %d -> %d, amount: %d\n",
+                                  req->account_index + ACCOUNT_ID_START,
+                                  req->target_index + ACCOUNT_ID_START,
+                                  req->amount); 
+      if (send_text(req->peer_fd, msg) < 0) {
+        receiver_fd[req->target_index] = -1;
+        requestP[req->peer_fd].close_pending = true;
+        goto release_lock_on_failure;
+      }
+      if (send_text(req->peer_fd, accept_prompt) < 0) {
+        receiver_fd[req->target_index] = -1;
+        requestP[req->peer_fd].close_pending = true;
+        goto release_lock_on_failure;
+      }
+
+      requestP[req->peer_fd].state = WAIT_TRANSFER_IN; 
+      req->state = WAIT_TRANSFER_OUT;
+      return true;
+    }
+    
+    // error handled by default handler
+    send_text(req->conn_fd, ">>> [Error] Invalid command.\n");
+    return false;
+
+handle_transfer_ready_locked:
+    // error handled by default handler
+    if (send_text(req->conn_fd, ">>> Locked.\n") < 0)
+      return false;
+    if (send_text(req->conn_fd, ready_prompt) < 0)
+      return false;
+    return true;
+
+release_lock_on_failure:
+    record_owner[req->target_index] = -1;
+    record_owner[req->account_index] = -1;
+    set_record_lock(req->target_index, F_UNLCK);
+    set_record_lock(req->account_index, F_UNLCK);
     return false;
 }
 
@@ -307,8 +672,115 @@ static bool handle_wait_transfer(request *req, const char *line) {
      * a pending offer. Exit/invalid input use close_client() cleanup.
      * Complete/cancel/reject must release both locks and registration.
      */
-    (void)line;
-    (void)send_text(req->conn_fd, ">>> [Error] Invalid command.\n");
+    if (req->state == WAIT_RECEIVE && strcmp(line, "cancel") == 0) {
+      // error handled by cleanup_transfer()
+      if (send_text(req->conn_fd, ">>> Receive canceled.\n") < 0)
+        return false;
+      if (send_text(req->conn_fd, ready_prompt) < 0)
+        return false;
+      return true;
+    }
+
+    if (req->state == WAIT_TRANSFER_OUT && strcmp(line, "cancel") == 0) {
+      // error handled by cleanup_transfer
+      if (send_text(req->conn_fd, ">>> Transfer canceled.\n") < 0)
+        return false;
+      if (send_text(req->peer_fd, ">>> Transfer canceled.\n") < 0) {
+        requestP[req->peer_fd].close_pending = true;
+        return true;
+      }
+
+        
+      // remove transfer, receive registration, set both client states to READY,
+      // release write locks
+      CLOSE_TRANSFER(req);
+
+      // error handled by default handler
+      if (send_text(req->conn_fd, ready_prompt) < 0)
+        return false;
+      if (send_text(req->peer_fd, ready_prompt) < 0)
+        requestP[req->peer_fd].close_pending = true;
+      return true;
+    }
+
+    if (strcmp(line, "exit") == 0) {
+      // error handled by cleanup_transfer()
+      send_text(req->conn_fd, ">>> Client exit.\n");
+      return false;
+    }
+
+    if (req->state == WAIT_TRANSFER_IN && strcmp(line, "accept") == 0) {
+      // error handled by cleanup_transfer()
+      request *sender_req = &requestP[req->peer_fd];
+
+      account_record sender_record = { .id = sender_req->account_index + ACCOUNT_ID_START,
+                                       .balance = sender_req->current_balance - sender_req->amount};
+      if (write_record_at(sender_req->account_index, &sender_record) < 0)
+        // reap client upon transfer failure
+        return false;
+
+      account_record receiver_record = { .id = req->account_index + ACCOUNT_ID_START,
+                                         .balance = req->current_balance + sender_req->amount};
+      if (write_record_at(req->account_index, &receiver_record) < 0) {
+        // transfer isn't complete, write back old value
+        sender_record.balance = sender_req->current_balance;
+        write_record_at(sender_req->account_index, &sender_record);
+        // reap client upon transfer failure
+        return false;
+      }
+      sender_req->current_balance = sender_record.balance;
+      req->current_balance = receiver_record.balance;
+
+      // error handled by cleanup_transfer
+      snprintf(msg, MAX_MSG_LEN, ">>> Account %d balance: %d\n>>> Account %d balance: %d\n",
+                                  sender_req->account_index + ACCOUNT_ID_START,
+                                  sender_req->current_balance,
+                                  req->account_index + ACCOUNT_ID_START,
+                                  req->current_balance);
+      if (send_text(req->conn_fd, ">>> Transfer completed.\n") < 0)
+        return false;
+      if (send_text(req->conn_fd, msg) < 0)
+        return false;
+      if (send_text(sender_req->conn_fd, ">>> Transfer completed.\n") < 0) {
+        sender_req->close_pending = true;
+        return true;
+      }
+      if (send_text(sender_req->conn_fd, msg) < 0) {
+        sender_req->close_pending = true;
+        return true;
+      }
+
+      CLOSE_TRANSFER(sender_req);
+
+      // error handled by default handler
+      if (send_text(req->conn_fd, ready_prompt) < 0)
+        return false;
+      if (send_text(sender_req->conn_fd, ready_prompt) < 0)
+        sender_req->close_pending = true;
+      return true;
+    }
+
+    if (req->state == WAIT_TRANSFER_IN && strcmp(line, "reject") == 0) {
+      // error handled by cleanup_transer()
+      if (send_text(req->conn_fd, ">>> Transfer rejected.\n") < 0)
+        return false;
+      if (send_text(req->peer_fd, ">>> Transfer rejected.\n") < 0) {
+        requestP[req->peer_fd].close_pending = true;
+        return true;
+      }
+
+      CLOSE_TRANSFER(&requestP[req->peer_fd]);
+
+      // error handled by default handler
+      if (send_text(req->conn_fd, ready_prompt) < 0)
+        return false;
+      if (send_text(req->peer_fd, ready_prompt) < 0)
+        requestP[req->peer_fd].close_pending = true;
+      return true;
+    }
+    
+    // error handled by cleanup_transfer()
+    send_text(req->conn_fd, ">>> [Error] Invalid command.\n");
     return false;
 }
 
@@ -336,8 +808,26 @@ static bool drain_commands(request *req) {
      * add remains WAIT_UPDATE; close returns READY, so later lines in the
      * same batch must be interpreted using the resulting state.
      */
-    (void)req; (void)handle_command;
-    return true;
+     char line[MAX_MSG_LEN];
+     int popped;
+     int fd = req->conn_fd;
+
+     while (1) {
+       popped = pop_command(req, line, MAX_MSG_LEN);
+
+       if (!popped)
+         break;
+       
+       if (popped < 0) {
+         send_text(fd, ">>> [Error] Invalid command.\n");
+         return false;
+       }
+
+       if (!handle_command(req, line))
+         return false;
+         
+     }
+     return true;
 }
 
 static void init_server(unsigned short port) {
@@ -379,7 +869,6 @@ static void init_server(unsigned short port) {
 
 
 static void serve_clients(void) {
-    (void)drain_commands; /* Used by the TODO 3 event loop. */
     /*
      * TODO 3: Replace this one-client-at-a-time loop with select().
      * Keep independent client states and partial input, and handle cleanup.
@@ -390,59 +879,92 @@ static void serve_clients(void) {
      * Implement this loop for Tasks 3 and 4. Transfer lock conflicts return
      * Locked immediately; no waiting states or automatic retries exist.
      */
+    int newfd, nready, status;
+    maxfd = svr.listen_fd;
     while (1) {
-        close_failed_clients(NULL);
+        close_failed_clients(&master_set);
+
         struct sockaddr_in peer;
         socklen_t peer_len = sizeof(peer);
-        int fd = accept(svr.listen_fd, (struct sockaddr *)&peer, &peer_len);
-        if (fd < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            ERR_EXIT("accept");
+
+        FD_SET(svr.listen_fd, &master_set);
+        memcpy(&read_set, &master_set, sizeof(master_set));
+        FD_CLR(svr.listen_fd, &master_set);
+        memcpy(&write_set, &master_set, sizeof(master_set));
+
+        errno = 0;
+        nready = select(maxfd+1, &read_set, &write_set, NULL, NULL);
+        
+        if (nready == 0 || errno == EINTR)
+          continue;
+
+        if (nready < 0) 
+          ERR_EXIT("select failure");
+
+        // accept newfd if listen_fd is ready to read
+        if (FD_ISSET(svr.listen_fd, &read_set)) {
+          errno = 0;
+          newfd = accept(svr.listen_fd, (struct sockaddr *)&peer, &peer_len);
+
+          if (errno == EINTR || errno == EMFILE || errno == ENFILE) {
+              continue;
+          }
+
+          if (newfd < 0) {
+              ERR_EXIT("accept");
+          }
+
+          if (newfd >= FD_SETSIZE) {
+              close(newfd);
+              continue;
+          }
+          maxfd = maxfd > newfd ? maxfd : newfd;
+
+          // blocking newfd
+          FD_SET(newfd, &master_set);
+          init_request(&requestP[newfd]);
+          requestP[newfd].conn_fd = newfd;
+
+          if (send_text(newfd, welcome_banner) < 0 ||
+              send_text(newfd, ready_prompt) < 0) {
+            requestP[newfd].close_pending = true;
+          }
         }
-        if (fd >= maxfd) {
-            close(fd);
+
+        // process inputs of fd ready for read
+        for (int fd = 0; fd < maxfd+1; fd++) {
+          if (!FD_ISSET(fd, &read_set) || requestP[fd].close_pending
+                                       || fd == svr.listen_fd)
+            continue;   
+
+          status = append_input(&requestP[fd]);
+          
+          if (status == INPUT_EOF || status == INPUT_ERROR)
+            requestP[fd].close_pending = true;
+
+          if (status == INPUT_RETRY)
             continue;
         }
+        
+        // output to fds ready for write
+        for (int fd = 0; fd < maxfd+1; fd++) {
 
-        init_request(&requestP[fd]);
-        requestP[fd].conn_fd = fd;
-        if (send_text(fd, welcome_banner) < 0 ||
-            send_text(fd, ready_prompt) < 0) {
-            close_client(fd, NULL);
-            continue;
+         if (!FD_ISSET(fd, &write_set) || requestP[fd].close_pending)
+           continue;
+
+         if (!drain_commands(&requestP[fd]))
+           requestP[fd].close_pending = true;
+
         }
-
-        bool keep = true;
-        while (keep) {
-            int status = append_input(&requestP[fd]);
-            if (status == INPUT_EOF || status == INPUT_ERROR) {
-                break;
-            }
-            if (status == INPUT_RETRY) {
-                continue;
-            }
-
-            while (keep) {
-                char line[MAX_MSG_LEN];
-                int popped = pop_command(&requestP[fd], line, sizeof(line));
-                if (popped == 0) {
-                    break;
-                }
-                if (popped < 0) {
-                    (void)send_text(fd, ">>> [Error] Invalid command.\n");
-                    keep = false;
-                    break;
-                }
-                keep = handle_command(&requestP[fd], line);
-            }
-        }
-        close_client(fd, NULL);
-    }
+     }
 }
 
 int main(int argc, char **argv) {
+
+    FD_ZERO(&read_set);
+    FD_ZERO(&write_set);
+    FD_ZERO(&master_set);
+
     if (argc != 2) {
         fprintf(stderr, "usage: %s <port>\n", argv[0]);
         return EXIT_FAILURE;

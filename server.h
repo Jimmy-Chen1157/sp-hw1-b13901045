@@ -48,6 +48,7 @@ enum input_status {
     INPUT_RETRY = 2
 };
 
+
 typedef struct {
     char hostname[512];
     unsigned short port;
